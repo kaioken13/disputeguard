@@ -1,12 +1,10 @@
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 
 class CustomerDisputeInput(BaseModel):
-    order_id: str = Field(
-        ..., description="Identificador único do pedido, ex: ORD-1042"
-    )
+    order_id: str = Field(..., description="Identificador único do pedido, ex: ORD-101")
     customer_id: str = Field(..., description="ID do usuário reclamante")
     dispute_text: str = Field(
         ..., description="Relato do problema enviado pelo cliente"
@@ -29,6 +27,22 @@ class OrderDetails(BaseModel):
     promised_delivery_time_min: int
     actual_delivery_time_min: int
     customer_dispute_rate_last_10: float
+
+
+class ToolTrace(BaseModel):
+    step: int
+    tool_name: str
+    arguments: dict[str, Any]
+    output: Any
+    latency_ms: float
+
+
+class AgentState(BaseModel):
+    dispute_input: CustomerDisputeInput
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    tool_traces: list[ToolTrace] = Field(default_factory=list)
+    step_count: int = 0
+    max_steps: int = 5
 
 
 class DisputeResolution(BaseModel):
@@ -55,3 +69,10 @@ class DisputeResolution(BaseModel):
         le=1.0,
         description="Grau de certeza do agente sobre a decisão aplicada",
     )
+
+
+class DisputeResponseWithTrace(BaseModel):
+    resolution: DisputeResolution
+    steps_taken: int
+    tools_called: list[str]
+    traces: list[ToolTrace]

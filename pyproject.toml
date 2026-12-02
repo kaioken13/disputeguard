@@ -14,6 +14,7 @@ dependencies = [
     "pydantic>=2.6.0",
     "litellm>=1.30.0",
     "chromadb>=0.4.24",
+    "mcp>=2.3.0",
 ]
 
 [project.optional-dependencies]

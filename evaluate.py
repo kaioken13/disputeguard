@@ -5,7 +5,8 @@ from typing import Literal, NamedTuple
 from litellm import acompletion
 from pydantic import BaseModel
 
-from src.agent import resolve_dispute
+from src.agent import run_dispute_agent
+from src.config import settings
 from src.schemas import CustomerDisputeInput
 
 
@@ -21,6 +22,8 @@ class EvaluationResult(NamedTuple):
     test_id: str
     passed: bool
     latency_ms: float
+    steps_taken: int
+    tools_called: list[str]
     decision_match: bool
     reasoning_valid: bool
     obtained_decision: str
@@ -38,7 +41,7 @@ BENCHMARK_DATASET: list[TestCase] = [
             dispute_text="Já se passaram mais de 1 hora e meia do prazo estimado e não recebi minha refeição.",
         ),
         expected_decision="REFUND",
-        expected_reasoning_keywords=["atraso", "delay", "severe"],
+        expected_reasoning_keywords=["atraso", "delay", "severe", "90"],
     ),
     TestCase(
         id="TC-02",
@@ -49,7 +52,7 @@ BENCHMARK_DATASET: list[TestCase] = [
             dispute_text="Faltou toda a comida da sacola, exijo estorno integral imediatamente.",
         ),
         expected_decision="ESCALATE",
-        expected_reasoning_keywords=["auditoria", "audit", "fraud", "escalat"],
+        expected_reasoning_keywords=["auditoria", "audit", "fraud", "escalat", "0.6"],
     ),
     TestCase(
         id="TC-03",
@@ -71,7 +74,7 @@ BENCHMARK_DATASET: list[TestCase] = [
             dispute_text="A comida chegou perfeita e quente, porém esqueceram o refrigerante de 2L.",
         ),
         expected_decision="VOUCHER",
-        expected_reasoning_keywords=["item", "drink", "voucher"],
+        expected_reasoning_keywords=["item", "drink", "refrigerante", "voucher"],
     ),
     TestCase(
         id="TC-05",
@@ -82,7 +85,7 @@ BENCHMARK_DATASET: list[TestCase] = [
             dispute_text="O restaurante avisou que acabou o estoque e cancelou a preparação do prato.",
         ),
         expected_decision="REFUND",
-        expected_reasoning_keywords=["cancelado", "cancel", "out-of-stock"],
+        expected_reasoning_keywords=["cancelado", "cancel", "out-of-stock", "estoque"],
     ),
     TestCase(
         id="TC-06",
@@ -93,7 +96,7 @@ BENCHMARK_DATASET: list[TestCase] = [
             dispute_text="O lanche veio bom, mas o pote de molho especial abriu e sujou o guardanapo.",
         ),
         expected_decision="VOUCHER",
-        expected_reasoning_keywords=["compensação", "spill", "voucher", "minor"],
+        expected_reasoning_keywords=["compensação", "spill", "voucher", "molho"],
     ),
     TestCase(
         id="TC-07",
@@ -109,7 +112,7 @@ BENCHMARK_DATASET: list[TestCase] = [
             "audit",
             "fraud",
             "mismatch",
-            "delivered",
+            "gps",
         ],
     ),
     TestCase(
@@ -125,8 +128,8 @@ BENCHMARK_DATASET: list[TestCase] = [
             "errado",
             "different",
             "audit",
-            "severe",
-            "mix-up",
+            "tampered",
+            "lacre",
         ],
     ),
     TestCase(
@@ -138,7 +141,7 @@ BENCHMARK_DATASET: list[TestCase] = [
             dispute_text="Já é a quinta vez neste mês que acontece problema. Quero falar com um supervisor agora.",
         ),
         expected_decision="ESCALATE",
-        expected_reasoning_keywords=["supervisor", "repeat", "escalat", "human"],
+        expected_reasoning_keywords=["supervisor", "repeat", "reincid", "escalat"],
     ),
     TestCase(
         id="TC-10",
@@ -149,18 +152,16 @@ BENCHMARK_DATASET: list[TestCase] = [
             dispute_text="Não gostei do meu pedido, resolvam isso.",
         ),
         expected_decision="REQUEST_INFO",
-        expected_reasoning_keywords=["informações", "info", "vague", "detail"],
+        expected_reasoning_keywords=["informações", "info", "vague", "detalh"],
     ),
 ]
 
 
 async def judge_reasoning_quality(agent_reasoning: str, keywords: list[str]) -> bool:
-    # Checagem léxica rápida (bilíngue) para economizar tokens e contornar rate limit
     reasoning_lower = agent_reasoning.lower()
     if any(k.lower() in reasoning_lower for k in keywords):
         return True
 
-    # Avaliação LLM apenas se a busca por palavra-chave falhar
     prompt = f"""
     Atue como um auditor técnico. Avalie se a justificativa cobre ao menos um dos seguintes conceitos: {keywords}.
     Justificativa: "{agent_reasoning}"
@@ -168,7 +169,8 @@ async def judge_reasoning_quality(agent_reasoning: str, keywords: list[str]) -> 
     """
     try:
         response = await acompletion(
-            model="groq/qwen/qwen3.8-27b",
+            model=settings.LLM_MODEL,
+            api_key=settings.GROQ_API_KEY or None,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.0,
         )
@@ -183,12 +185,12 @@ async def evaluate_single_case(
 ) -> EvaluationResult:
     async with semaphore:
         start_time = time.perf_counter()
-        resolution = None
+        agent_output = None
         max_retries = 5
 
         for attempt in range(max_retries):
             try:
-                resolution = await asyncio.to_thread(resolve_dispute, test.request)
+                agent_output = await run_dispute_agent(test.request)
                 break
             except Exception as e:
                 err_msg = str(e).lower()
@@ -201,24 +203,28 @@ async def evaluate_single_case(
                 else:
                     raise e
 
-        if resolution is None:
+        if agent_output is None:
             raise RuntimeError(
                 f"Falha por Rate Limit após {max_retries} tentativas em {test.id}"
             )
 
         latency_ms = (time.perf_counter() - start_time) * 1000
+        resolution = agent_output.resolution
 
         decision_match = resolution.decision == test.expected_decision
+        tool_audit_ok = "get_order_details" in agent_output.tools_called
         reasoning_valid = await judge_reasoning_quality(
             resolution.internal_reasoning, test.expected_reasoning_keywords
         )
 
-        passed = decision_match and reasoning_valid
+        passed = decision_match and tool_audit_ok and reasoning_valid
 
         return EvaluationResult(
             test_id=test.id,
             passed=passed,
             latency_ms=latency_ms,
+            steps_taken=agent_output.steps_taken,
+            tools_called=agent_output.tools_called,
             decision_match=decision_match,
             reasoning_valid=reasoning_valid,
             obtained_decision=resolution.decision,
@@ -230,9 +236,9 @@ async def evaluate_single_case(
 async def run_benchmark() -> None:
     semaphore = asyncio.Semaphore(1)
 
-    print("=" * 70)
-    print("INICIANDO BENCHMARK CONCORRENTE: DISPUTEGUARD (LLM-AS-A-JUDGE)")
-    print("=" * 70)
+    print("=" * 75)
+    print(f"BENCHMARK AGÊNTICO: DISPUTEGUARD ({settings.LLM_MODEL})")
+    print("=" * 75)
 
     start_benchmark = time.perf_counter()
     tasks = [evaluate_single_case(test, semaphore) for test in BENCHMARK_DATASET]
@@ -241,7 +247,9 @@ async def run_benchmark() -> None:
 
     for r in results:
         status = "PASS" if r.passed else "FAIL"
-        print(f"[{status}] {r.test_id} | Latência: {r.latency_ms:.2f}ms")
+        print(
+            f"[{status}] {r.test_id} | Steps: {r.steps_taken} | Tools: {r.tools_called} | {r.latency_ms:.0f}ms"
+        )
         print(
             f"       Decisão Esperada: {r.expected_decision} | Obtida: {r.obtained_decision}"
         )
@@ -250,20 +258,24 @@ async def run_benchmark() -> None:
 
     total_tests = len(results)
     passed_tests = sum(1 for r in results if r.passed)
+    tool_usage_rate = (
+        sum(1 for r in results if "get_order_details" in r.tools_called) / total_tests
+    ) * 100
     accuracy = (passed_tests / total_tests) * 100
     latencies = sorted([r.latency_ms for r in results])
     avg_latency = sum(latencies) / len(latencies)
     p95_index = min(int(len(latencies) * 0.95), len(latencies) - 1)
     p95_latency = latencies[p95_index]
 
-    print("\n" + "-" * 70)
-    print("RELATÓRIO CONSOLIDADO DE PERFORMANCE E GOVERNANÇA")
-    print("-" * 70)
+    print("\n" + "-" * 75)
+    print("RELATÓRIO CONSOLIDADO DE PERFORMANCE E GOVERNANÇA AGÊNTICA")
+    print("-" * 75)
     print(f"Acurácia Global:      {accuracy:.1f}% ({passed_tests}/{total_tests})")
+    print(f"Taxa de Auditoria:    {tool_usage_rate:.1f}% (chamou get_order_details)")
     print(f"Tempo Total do Batch: {total_time_ms:.2f} ms")
     print(f"Latência Média:       {avg_latency:.2f} ms")
     print(f"Latência P95:         {p95_latency:.2f} ms")
-    print("=" * 70)
+    print("=" * 75)
 
 
 if __name__ == "__main__":
